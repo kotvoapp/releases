@@ -159,11 +159,11 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon
-            os: macos-latest
+            os: macos-15-intel
             target: aarch64-apple-darwin
             arch: aarch64
           - label: macOS Intel
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             arch: x86_64
           - label: Windows x64
@@ -188,9 +188,19 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache cargo-packager binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install cargo-packager
         shell: bash
-        run: cargo install cargo-packager --locked --version 0.11.8
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-packager >/dev/null 2>&1; then
+            cargo install cargo-packager --locked --version 0.11.8
+          fi
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
