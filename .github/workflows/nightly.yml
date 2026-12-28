@@ -5,6 +5,12 @@ name: Nightly Release CI
     # 19:00 UTC = 03:00 Asia/Shanghai (next day)
     - cron: "0 19 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if this commit was already published as a nightly"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -43,6 +49,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
 
@@ -78,21 +85,41 @@ jobs:
           tag_name="v${nightly_version}"
           previous_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-nightly.*' "${target_sha}" 2>/dev/null || true)"
 
+          # Latest published nightly release in the public repo, if any.
+          last_nightly_tag="$(gh release list --repo "${RELEASES_REPO}" --limit 100 --json tagName,isDraft \
+            | jq -r '[.[] | select((.isDraft | not) and (.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.")))] | sort_by(.tagName) | last | .tagName // empty')"
+          last_nightly_sha=""
+          if [[ -n "${last_nightly_tag}" ]]; then
+            last_nightly_body="$(gh release view "${last_nightly_tag}" --repo "${RELEASES_REPO}" --json body --jq .body)"
+            last_nightly_sha="$(printf '%s' "${last_nightly_body}" | grep -oE 'kotvo-source-sha: [0-9a-f]{40}' | tail -n 1 | awk '{print $2}' || true)"
+            if [[ -z "${last_nightly_sha}" ]]; then
+              # Older nightly releases recorded commit short ids in the notes list; the last entry is HEAD.
+              last_nightly_sha="$(printf '%s' "${last_nightly_body}" | grep -oE '\([0-9a-f]{8}\)' | tail -n 1 | tr -d '()' || true)"
+            fi
+          fi
+
           if [[ -n "${previous_tag}" ]]; then
             changed_count="$(git rev-list --count "${previous_tag}..${target_sha}")"
           else
             changed_count="$(git rev-list --count "${target_sha}")"
           fi
 
+          force="${FORCE:-false}"
           should_release=true
-          if [[ "${changed_count}" == "0" ]]; then
+          if [[ "${force}" != "true" && -n "${last_nightly_sha}" && "${target_sha}" == "${last_nightly_sha}"* ]]; then
+            echo "Commit ${target_sha} was already published as ${last_nightly_tag}; skipping nightly release."
+            should_release=false
+          elif [[ "${force}" != "true" && "${changed_count}" == "0" ]]; then
             echo "No commits since ${previous_tag:-repository start}; skipping nightly release."
             should_release=false
           fi
 
           release_id=""
           if [[ "${should_release}" == "true" ]]; then
-            if [[ -n "${previous_tag}" ]]; then
+            if [[ -n "${last_nightly_sha}" && "${last_nightly_sha}" != "${target_sha}" ]] && git merge-base --is-ancestor "${last_nightly_sha}" "${target_sha}" 2>/dev/null; then
+              range="${last_nightly_sha}..${target_sha}"
+              since="${last_nightly_tag}"
+            elif [[ -n "${previous_tag}" ]]; then
               range="${previous_tag}..${target_sha}"
               since="${previous_tag}"
             else
@@ -102,7 +129,7 @@ jobs:
             {
               printf 'Changes since %s:\n\n' "${since}"
               git log --reverse --pretty=format:'* %s (%h)' "${range}"
-              printf '\n'
+              printf '\n\n<!-- kotvo-source-sha: %s -->\n' "${target_sha}"
             } > release-body.md
 
             # 先建草稿：资产与清单都齐了再发布，避免半成品被用户看到。
