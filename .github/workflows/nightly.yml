@@ -94,7 +94,7 @@ jobs:
             last_nightly_sha="$(printf '%s' "${last_nightly_body}" | grep -oE 'kotvo-source-sha: [0-9a-f]{40}' | tail -n 1 | awk '{print $2}' || true)"
             if [[ -z "${last_nightly_sha}" ]]; then
               # Older nightly releases recorded commit short ids in the notes list; the last entry is HEAD.
-              last_nightly_sha="$(printf '%s' "${last_nightly_body}" | grep -oE '\([0-9a-f]{8}\)' | tail -n 1 | tr -d '()' || true)"
+              last_nightly_sha="$(printf '%s' "${last_nightly_body}" | grep -oE '\([0-9a-f]{7,40}\)' | tail -n 1 | tr -d '()' || true)"
             fi
           fi
 
