@@ -158,14 +158,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon
-            os: macos-15-intel
-            target: aarch64-apple-darwin
-            arch: aarch64
-          - label: macOS Intel
-            os: macos-15-intel
-            target: x86_64-apple-darwin
-            arch: x86_64
           - label: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -367,9 +359,167 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-macos:
+    name: Build macOS (Apple Silicon + Intel)
+    needs: release-metadata
+    permissions:
+      contents: write
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.release-metadata.outputs.tag_name }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache cargo-packager binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-packager*
+          key: cargo-packager-0.11.8-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install cargo-packager
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v cargo-packager >/dev/null 2>&1; then
+            cargo install cargo-packager --locked --version 0.11.8
+          fi
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: macos-dual
+
+      - name: Build and package both targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="crates/kotvo-app/Cargo.toml"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "::group::Build ${target}"
+            cargo build --release --locked --manifest-path "${manifest}" --target "${target}"
+            cargo packager --release --manifest-path "${manifest}" --target "${target}"
+            echo "::endgroup::"
+          done
+
+      - name: Prepare updater packages (macOS .app.tar.gz)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/kotvo-app/Cargo.toml | head -n 1)"
+          for pair in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x86_64"; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
+            out_dir="target/${target}/release"
+            app_dir="$(find "${out_dir}" -name 'Kotvo.app' -type d | head -n 1)"
+            if [[ -z "${app_dir}" ]]; then
+              echo "::error::Built Kotvo.app bundle not found under ${out_dir}."
+              exit 1
+            fi
+            archive="${out_dir}/Kotvo_${version}_${arch}.app.tar.gz"
+            COPYFILE_DISABLE=1 tar -czf "${archive}" -C "$(dirname "${app_dir}")" "$(basename "${app_dir}")"
+            if ! tar -tzf "${archive}" | grep -q 'Contents/Info.plist$'; then
+              echo "::error::Packaged .app.tar.gz is missing Contents/Info.plist."
+              exit 1
+            fi
+          done
+
+      - name: Sign updater packages (minisign Ed25519 prehashed)
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          TAG_NAME: ${{ needs.release-metadata.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MINISIGN_SECRET_KEY:-}" ]]; then
+            echo "::error::MINISIGN_SECRET_KEY is not set."
+            exit 1
+          fi
+          tool_dir="target/ci-minisign"
+          mkdir -p "${tool_dir}/zip"
+          version_minisign="2.0.1"
+          asset="minisign-${version_minisign}-macos.zip"
+          expected_sha="ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6"
+          curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${version_minisign}/${asset}" -o "${tool_dir}/minisign.zip"
+          echo "${expected_sha}  ${tool_dir}/minisign.zip" | shasum -a 256 -c -
+          tar -xf "${tool_dir}/minisign.zip" -C "${tool_dir}/zip"
+          minisign_bin="$(find "${tool_dir}/zip" -name 'minisign' -type f ! -name '._*' | head -n 1)"
+          chmod +x "${minisign_bin}"
+          key_file="${tool_dir}/minisign.key"
+          pub_file="${tool_dir}/minisign.pub"
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "${key_file}"
+          if ! "${minisign_bin}" -R -W -f -s "${key_file}" -p "${pub_file}" >/dev/null 2>&1; then
+            echo "::error::MINISIGN_SECRET_KEY must be an unencrypted Ed25519 minisign key generated with 'minisign -G -E -W'."
+            exit 1
+          fi
+          if ! awk 'NR==2 { found = ($0 ~ /^RW/) } END { exit !found }' "${pub_file}"; then
+            echo "::error::MINISIGN_SECRET_KEY is not an Ed25519 key; updater requires legacy minisign Ed25519 keys."
+            exit 1
+          fi
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/kotvo-app/Cargo.toml | head -n 1)"
+          for pair in "aarch64-apple-darwin:aarch64" "x86_64-apple-darwin:x86_64"; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
+            out_dir="target/${target}/release"
+            pkg="${out_dir}/Kotvo_${version}_${arch}.app.tar.gz"
+            if [[ ! -f "${pkg}" ]]; then
+              echo "::error::Update package to sign not found: ${pkg}"
+              exit 1
+            fi
+            sig_file="${pkg}.sig"
+            "${minisign_bin}" -S -W -s "${key_file}" -x "${sig_file}" -m "${pkg}"
+            "${minisign_bin}" -V -x "${sig_file}" -p "${pub_file}" -m "${pkg}"
+            sig_b64="$(sed 's/\r$//' "${sig_file}" | base64 | tr -d '\n')"
+            pkg_name="$(basename "${pkg}")"
+            download_url="https://github.com/${RELEASES_REPO}/releases/download/${TAG_NAME}/${pkg_name}"
+            platform_key="darwin-${arch}-app"
+            jq -n \
+              --arg version "${version}" \
+              --arg url "${download_url}" \
+              --arg signature "${sig_b64}" \
+              --arg key "${platform_key}" \
+              '{version: $version, pub_date: null, url: $url, signature: $signature, platforms: {($key): {url: $url, signature: $signature}}}' \
+              > "fragment-${platform_key}.json"
+          done
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag_name="${{ needs.release-metadata.outputs.tag_name }}"
+          shopt -s nullglob
+          assets=(target/*/release/*.dmg target/*/release/*.app.tar.gz target/*/release/*.sig)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No macOS artifacts found under target/."
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            gh release upload "${tag_name}" "${asset}" --repo "${RELEASES_REPO}" --clobber
+          done
+
+      - name: Upload update manifest fragments
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-manifest-macos
+          path: |
+            fragment-darwin-aarch64-app.json
+            fragment-darwin-x86_64-app.json
+          if-no-files-found: error
+          retention-days: 7
+
   publish-update-manifest:
     name: Publish release and channel manifests
-    needs: [build-app, release-metadata]
+    needs: [build-app, build-macos, release-metadata]
     runs-on: ubuntu-latest
     permissions:
       contents: write
