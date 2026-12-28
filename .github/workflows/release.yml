@@ -1,0 +1,453 @@
+name: Release CI
+
+"on":
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag in kotvoapp/Kotvo to build, for example v1.2.0"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  # 公开发布仓库：CI 跑在这里，但源码从私有的 kotvoapp/Kotvo 临时检出。
+  SOURCE_REPO: kotvoapp/Kotvo
+  RELEASES_REPO: kotvoapp/releases
+
+concurrency:
+  group: release-${{ inputs.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-metadata:
+    name: Prepare Release
+    runs-on: ubuntu-latest
+    outputs:
+      prerelease: ${{ steps.release.outputs.prerelease }}
+      release_id: ${{ steps.release.outputs.release_id }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.tag_name }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          fetch-depth: 0
+
+      - name: Create draft release from changelogs
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+
+          tag_name="${INPUT_TAG_NAME}"
+          if [[ ! "${tag_name}" =~ ^v[0-9]+ ]]; then
+            echo "::error::Release tag must start with v followed by a version, got '${tag_name}'."
+            exit 1
+          fi
+
+          git fetch --force --tags
+          if ! git rev-parse --verify --quiet "refs/tags/${tag_name}" >/dev/null; then
+            echo "::error::Tag '${tag_name}' does not exist in ${SOURCE_REPO}."
+            exit 1
+          fi
+
+          git checkout --detach "refs/tags/${tag_name}"
+
+          if [[ ! -f CHANGELOG.md ]]; then
+            echo "::error::CHANGELOG.md is required. Update the changelogs before tagging a release."
+            exit 1
+          fi
+          if [[ ! -f CHANGELOG.zh-CN.md ]]; then
+            echo "::error::CHANGELOG.zh-CN.md is required. Update the changelogs before tagging a release."
+            exit 1
+          fi
+
+          version="${tag_name#v}"
+          manifest_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/kotvo-app/Cargo.toml | head -n 1)"
+          if [[ "${manifest_version}" != "${version}" ]]; then
+            echo "::error::Tag '${tag_name}' points at crates/kotvo-app/Cargo.toml version '${manifest_version}'."
+            exit 1
+          fi
+
+          extract_changelog_section() {
+            local file="$1"
+            local output="$2"
+
+            awk -v version="${version}" '
+            function is_target_heading(line) {
+              return line ~ "^##[[:space:]]+\\[?" version "\\]?"
+            }
+
+            /^##[[:space:]]+/ {
+              if (capture) {
+                exit
+              }
+
+              if (is_target_heading($0)) {
+                capture = 1
+                next
+              }
+            }
+
+            capture {
+              print
+            }
+            ' "${file}" | sed '/./,$!d' > "${output}"
+          }
+
+          extract_changelog_section CHANGELOG.md release-body-en.md
+          extract_changelog_section CHANGELOG.zh-CN.md release-body-zh.md
+
+          if [[ ! -s release-body-en.md ]]; then
+            echo "::error::CHANGELOG.md does not contain a release section for ${version}."
+            exit 1
+          fi
+          if [[ ! -s release-body-zh.md ]]; then
+            echo "::error::CHANGELOG.zh-CN.md does not contain a release section for ${version}."
+            exit 1
+          fi
+
+          {
+            cat release-body-en.md
+            printf '\n\n<hr>\n\n'
+            cat release-body-zh.md
+          } > release-body.md
+
+          prerelease=false
+          if [[ "${version}" == *-* ]]; then
+            prerelease=true
+          fi
+
+          title="${tag_name}"
+          if gh release view "${tag_name}" --repo "${RELEASES_REPO}" >/dev/null 2>&1; then
+            if [[ "${prerelease}" == "true" ]]; then
+              gh release edit "${tag_name}" --repo "${RELEASES_REPO}" --draft --prerelease --title "${title}" --notes-file release-body.md
+            else
+              gh release edit "${tag_name}" --repo "${RELEASES_REPO}" --draft --title "${title}" --notes-file release-body.md
+            fi
+          else
+            # tag 只存在于源码仓库；发布仓库里的同名 tag 由 gh 自动建在它的默认分支上。
+            if [[ "${prerelease}" == "true" ]]; then
+              gh release create "${tag_name}" --repo "${RELEASES_REPO}" --draft --prerelease --title "${title}" --notes-file release-body.md
+            else
+              gh release create "${tag_name}" --repo "${RELEASES_REPO}" --draft --title "${title}" --notes-file release-body.md
+            fi
+          fi
+
+          release_id="$(gh release view "${tag_name}" --repo "${RELEASES_REPO}" --json databaseId --jq .databaseId)"
+
+          {
+            echo "prerelease=${prerelease}"
+            echo "release_id=${release_id}"
+            echo "tag_name=${tag_name}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-app:
+    name: Build ${{ matrix.label }}
+    needs: release-metadata
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            arch: aarch64
+          - label: macOS Intel
+            os: macos-latest
+            target: x86_64-apple-darwin
+            arch: x86_64
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - label: Windows ARM64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            arch: aarch64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.release-metadata.outputs.tag_name }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --locked --version 0.11.8
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Build and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="crates/kotvo-app/Cargo.toml"
+          cargo build --release --locked --manifest-path "$manifest" --target "${{ matrix.target }}"
+          cargo packager --release --manifest-path "$manifest" --target "${{ matrix.target }}"
+
+      - name: Prepare updater package (macOS .app.tar.gz)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/kotvo-app/Cargo.toml | head -n 1)"
+          out_dir="target/${{ matrix.target }}/release"
+          app_dir="$(find "${out_dir}" -name 'Kotvo.app' -type d | head -n 1)"
+          if [[ -z "${app_dir}" ]]; then
+            app_dir="$(find target -name 'Kotvo.app' -type d | head -n 1)"
+          fi
+          if [[ -z "${app_dir}" ]]; then
+            echo "::error::Built Kotvo.app bundle not found under target/."
+            exit 1
+          fi
+          archive="${out_dir}/Kotvo_${version}_${{ matrix.arch }}.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "${archive}" -C "$(dirname "${app_dir}")" "$(basename "${app_dir}")"
+          if ! tar -tzf "${archive}" | grep -q 'Contents/Info.plist$'; then
+            echo "::error::Packaged .app.tar.gz is missing Contents/Info.plist."
+            exit 1
+          fi
+
+      - name: Sign updater package (minisign Ed25519 prehashed)
+        id: sign-update
+        shell: bash
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          TAG_NAME: ${{ needs.release-metadata.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          echo "signed=false" >> "${GITHUB_OUTPUT}"
+          if [[ -z "${MINISIGN_SECRET_KEY}" ]]; then
+            echo "::warning::MINISIGN_SECRET_KEY is not set. Publishing unsigned update packages; no update manifest will be published, so in-app updates stay unavailable for this release."
+            exit 0
+          fi
+
+          # 用工作区内的相对路径：Windows runner 的 RUNNER_TEMP 形如 "D:\a\_temp"，
+          # GNU tar 会把冒号前的 "D" 当成远端主机名而报 "Cannot connect to D: resolve failed"。
+          tool_dir="target/ci-minisign"
+          mkdir -p "${tool_dir}/zip" "${tool_dir}/bin"
+          version_minisign="2.0.1"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            asset="minisign-${version_minisign}-macos.zip"
+            expected_sha="ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6"
+          else
+            asset="minisign-${version_minisign}-win64.zip"
+            expected_sha="c96dba875b7b8ad9c0e5f1341182ee1854f03f8b0315dfd7faa39a9770297bf9"
+          fi
+          curl -fsSL "https://github.com/jedisct1/minisign/releases/download/${version_minisign}/${asset}" -o "${tool_dir}/minisign.zip"
+          echo "${expected_sha}  ${tool_dir}/minisign.zip" | shasum -a 256 -c - 2>/dev/null || echo "${expected_sha}  ${tool_dir}/minisign.zip" | sha256sum -c -
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            # Git Bash 里的 GNU tar 不支持 zip 压缩包（macOS 的 bsdtar 才支持），Windows 用 Expand-Archive 解。
+            powershell -NoProfile -Command "Expand-Archive -LiteralPath '${tool_dir}/minisign.zip' -DestinationPath '${tool_dir}/zip' -Force"
+          else
+            tar -xf "${tool_dir}/minisign.zip" -C "${tool_dir}/zip"
+          fi
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            minisign_bin="$(find "${tool_dir}/zip" -name 'minisign' -type f ! -name '._*' | head -n 1)"
+          else
+            # Windows runner（windows-latest）本身是 x64，目标架构是 ARM64 也一样；
+            # 但 aarch64 的 minisign.exe 在 x64 上跑不起来（不是有效的 Win32 应用程序）。
+            minisign_bin="${tool_dir}/zip/minisign-win64/x86_64/minisign.exe"
+          fi
+          chmod +x "${minisign_bin}" 2>/dev/null || true
+
+          key_file="${tool_dir}/minisign.key"
+          pub_file="${tool_dir}/minisign.pub"
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "${key_file}"
+          # Derive public key and require classic Ed25519 key (`RW...` line); SLH-DSA keys are rejected by minisign-verify.
+          if ! "${minisign_bin}" -R -W -f -s "${key_file}" -p "${pub_file}" >/dev/null 2>&1; then
+            echo "::error::MINISIGN_SECRET_KEY must be an unencrypted Ed25519 minisign key generated with 'minisign -G -E -W'."
+            exit 1
+          fi
+          if ! awk 'NR==2 { found = ($0 ~ /^RW/) } END { exit !found }' "${pub_file}"; then
+            echo "::error::MINISIGN_SECRET_KEY is not an Ed25519 key; updater requires legacy minisign Ed25519 keys."
+            exit 1
+          fi
+
+          out_dir="target/${{ matrix.target }}/release"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            pkg="$(ls "${out_dir}"/*.app.tar.gz | head -n 1)"
+            platform_key="darwin-${{ matrix.arch }}-app"
+          else
+            pkg="$(find "${out_dir}" -maxdepth 4 -name '*-setup.exe' -type f | head -n 1)"
+            platform_key="windows-${{ matrix.arch }}-nsis"
+          fi
+          if [[ -z "${pkg}" || ! -f "${pkg}" ]]; then
+            echo "::error::Update package to sign not found in ${out_dir}."
+            exit 1
+          fi
+          sig_file="${pkg}.sig"
+          # Standard prehashed Ed25519 signature (no `-l` legacy flag): updater verifies with allow_legacy=false.
+          "${minisign_bin}" -S -W -s "${key_file}" -x "${sig_file}" -m "${pkg}"
+          # Windows 的 minisign.exe 以文本模式写文件，行尾是 CRLF；清单里存的是 LF 文本的 base64。
+          # 这里把 .sig 也归一化成 LF，保证「清单 signature」与「已发布的 .sig」是同一份字节。
+          if grep -q $'\r' "${sig_file}"; then
+            sed 's/\r$//' "${sig_file}" > "${sig_file}.lf" && mv "${sig_file}.lf" "${sig_file}"
+          fi
+          "${minisign_bin}" -V -x "${sig_file}" -p "${pub_file}" -m "${pkg}"
+
+          # Manifest `signature` is base64 of the LF-normalized minisign signature file text.
+          sig_b64="$(sed 's/\r$//' "${sig_file}" | base64 | tr -d '\n')"
+          pkg_name="$(basename "${pkg}")"
+          download_url="https://github.com/${RELEASES_REPO}/releases/download/${TAG_NAME}/${pkg_name}"
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' crates/kotvo-app/Cargo.toml | head -n 1)"
+          fragment="fragment-${platform_key}.json"
+          jq -n \
+            --arg version "${version}" \
+            --arg url "${download_url}" \
+            --arg signature "${sig_b64}" \
+            --arg key "${platform_key}" \
+            '{version: $version, pub_date: null, url: $url, signature: $signature, platforms: {($key): {url: $url, signature: $signature}}}' \
+            > "${fragment}"
+
+          # 安装包与签名文件都直接落在 out_dir 根下（macOS 的 .app.tar.gz、Windows 的 NSIS 都是），
+          # 此时再把签名复制到同一个目录会因 "are identical" 报错退出；只有签名仍在子目录时才需要复制。
+          sig_name="$(basename "${sig_file}")"
+          if [[ ! -f "${out_dir}/${sig_name}" ]]; then
+            cp "${sig_file}" "${out_dir}/"
+          fi
+          # 用工作区相对路径：Windows runner 下 ${PWD} 是 MSYS 风格的 "/d/a/Kotvo/Kotvo"，
+          # upload-artifact 走 Node 路径解析会当成 "D:\d\a\..." 而找不到文件。
+          echo "fragment_path=${fragment}" >> "${GITHUB_OUTPUT}"
+          echo "signed=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag_name="${{ needs.release-metadata.outputs.tag_name }}"
+          out_dir="target/${{ matrix.target }}/release"
+          shopt -s nullglob
+          assets=("$out_dir"/*-setup.exe "$out_dir"/*.dmg "$out_dir"/*.app.tar.gz "$out_dir"/*.sig)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No installer artifacts found in ${out_dir}."
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            gh release upload "${tag_name}" "${asset}" --repo "${RELEASES_REPO}" --clobber
+          done
+
+      - name: Upload update manifest fragment
+        if: steps.sign-update.outputs.signed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: update-manifest-${{ matrix.target }}
+          path: ${{ steps.sign-update.outputs.fragment_path }}
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-update-manifest:
+    name: Publish release and channel manifests
+    needs: [build-app, release-metadata]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed manifest fragments
+        uses: actions/download-artifact@v4
+        with:
+          pattern: update-manifest-*
+          merge-multiple: true
+
+      - name: Merge fragments into latest.json
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-metadata.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fragments=(fragment-*.json)
+          if [[ ${#fragments[@]} -eq 0 ]]; then
+            echo "::warning::No signed manifest fragments produced; skipping update manifests."
+            echo "has_manifest=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # 用 release id 取元数据：草稿 release 走 tag 查询接口会 404。
+          release_meta="$(gh api "repos/${RELEASES_REPO}/releases/${RELEASE_ID}")"
+          notes="$(jq -r '.body // ""' <<<"${release_meta}")"
+          pub_date="$(jq -r '.published_at // .created_at // ""' <<<"${release_meta}")"
+          jq -s \
+            --arg notes "${notes}" \
+            --arg pub_date "${pub_date}" \
+            '{
+              version: .[0].version,
+              notes: (if $notes == "" then null else $notes end),
+              pub_date: (if $pub_date == "" then null else $pub_date end),
+              platforms: (map(.platforms) | add),
+              url: .[0].url,
+              signature: .[0].signature
+            }' "${fragments[@]}" > latest.json
+          echo "merged ${#fragments[@]} platform fragments into latest.json"
+          echo "has_manifest=true" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload manifest to the tagged release
+        if: steps.merge.outputs.has_manifest == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-metadata.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          gh release upload "${TAG_NAME}" latest.json --repo "${RELEASES_REPO}" --clobber
+
+      - name: Publish the rolling channel manifest
+        if: steps.merge.outputs.has_manifest == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-metadata.outputs.tag_name }}
+          IS_PRERELEASE: ${{ needs.release-metadata.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          channel="stable"
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            channel="beta"
+          fi
+
+          # 滚动清单 release：客户端按固定 tag 拉取，不受按版本号的 Release 影响。
+          # 标成 prerelease，避免抢走仓库的 "Latest release" 标记。
+          if ! gh release view "kotvo-channel" --repo "${RELEASES_REPO}" >/dev/null 2>&1; then
+            gh release create "kotvo-channel" \
+              --repo "${RELEASES_REPO}" \
+              --prerelease \
+              --title "Kotvo update channel manifests" \
+              --notes "Rolling manifests consumed by the in-app updater: stable.json / beta.json / nightly.json. Written by CI; do not edit by hand."
+          fi
+          cp latest.json "${channel}.json"
+          gh release upload "kotvo-channel" "${channel}.json" --repo "${RELEASES_REPO}" --clobber
+          echo "published ${channel}.json to kotvo-channel"
+
+      - name: Publish the tagged release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.release-metadata.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          # release-metadata 建的是草稿：等资产与清单都齐了再发布，避免半成品被用户看到。
+          gh api -X PATCH "repos/${RELEASES_REPO}/releases/${RELEASE_ID}" -F draft=false > /dev/null
+          echo "published release ${RELEASE_ID}"
